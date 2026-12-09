@@ -30,16 +30,17 @@ class MainActivity : ComponentActivity() {
 
     private var status by mutableStateOf("Disconnected")
     private var positionsSynced by mutableStateOf(false)
+    private var manualMode by mutableStateOf(false)   // firmware Mode: false = auto tracker, true = app steers
     private var activeJog by mutableStateOf<Jog?>(null)
-    private var stopPending by mutableStateOf(false)
 
+    // Servo angles in degrees (firmware Servo A = pan/H1, Servo B = tilt/H2).
     private var h1Position by mutableStateOf(0)
     private var h2Position by mutableStateOf(0)
 
-    // Firmware units: V, A, W; photodiodes are in V.
+    // Null means no valid measurement is currently available.
+    // Firmware units: mV, mA, mW; photodiodes and battery are in mV.
     private var solarMeasurements by mutableStateOf<FloatArray?>(null)
     private var photodiodeMeasurements by mutableStateOf<FloatArray?>(null)
-
     private var batteryVoltage by mutableStateOf<Float?>(null)
 
     private val permissions = arrayOf(
@@ -64,7 +65,7 @@ class MainActivity : ComponentActivity() {
                 if (newStatus != "Connected - Services discovered") {
                     positionsSynced = false
                     activeJog = null
-                    stopPending = false
+                    manualMode = false   // firmware returns to auto on disconnect
                     solarMeasurements = null
                     photodiodeMeasurements = null
                     batteryVoltage = null
@@ -77,20 +78,29 @@ class MainActivity : ComponentActivity() {
             },
             onSolarReceived = { values -> solarMeasurements = values },
             onPhotodiodesReceived = { values -> photodiodeMeasurements = values },
-            onBatteryReceived = { voltage -> batteryVoltage = voltage },
-            onServoWriteResult = { _, command, success ->
-                if (command == BleManager.SERVO_CMD_STOP) stopPending = false
-                if (!success) {
+            onBatteryReceived = { mv -> batteryVoltage = mv },
+            onServoWriteResult = { servoId, angle, success ->
+                if (success) {
+                    when (servoId) {
+                        0 -> h1Position = angle
+                        1 -> h2Position = angle
+                    }
+                } else {
                     Toast.makeText(this, "Command submission failed", Toast.LENGTH_SHORT).show()
                 }
-                // Command values 0, 1, and 2 are not positions. Positions are
-                // obtained separately from the existing position characteristic.
+            },
+            onModeWriteResult = { manual, success ->
+                if (success) {
+                    manualMode = manual
+                } else {
+                    Toast.makeText(this, "Mode change failed", Toast.LENGTH_SHORT).show()
+                }
             }
         )
 
         setContent {
-            val controlsEnabled = status == "Connected - Services discovered" &&
-                    positionsSynced && !stopPending
+            val connected = status == "Connected - Services discovered" && positionsSynced
+            val controlsEnabled = connected && manualMode
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -124,56 +134,67 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(16.dp))
 
                         Text("Manual Control", style = MaterialTheme.typography.titleLarge)
-                        Text("Press and hold to move; release to stop.",
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (manualMode) "Manual" else "Auto (tracking light)")
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = manualMode,
+                                onCheckedChange = { on ->
+                                    if (!bleManager.setMode(on)) {
+                                        Toast.makeText(this@MainActivity, "Mode change failed",
+                                            Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = connected && activeJog == null
+                            )
+                        }
+                        Text("Press and hold an arrow to move; release to stop.",
                             style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(12.dp))
 
-                        // Preserve the existing physical direction mapping.
+                        // Direction mapping matches the mechanism: up/right = angle up.
                         JogButton("↑", "Tilt up", Jog(1, true), controlsEnabled)
                         Spacer(Modifier.height(8.dp))
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            JogButton("←", "Rotate left", Jog(0, true), controlsEnabled)
+                            JogButton("←", "Pan left", Jog(0, false), controlsEnabled)
                             Spacer(Modifier.width(48.dp))
-                            JogButton("→", "Rotate right", Jog(0, false), controlsEnabled)
+                            JogButton("→", "Pan right", Jog(0, true), controlsEnabled)
                         }
                         Spacer(Modifier.height(8.dp))
                         JogButton("↓", "Tilt down", Jog(1, false), controlsEnabled)
 
                         Spacer(Modifier.height(12.dp))
                         if (positionsSynced) {
-                            Text("H1 Saved: $h1Position µs")
-                            Text("H2 Saved: $h2Position µs")
+                            Text("Pan (H1): $h1Position°")
+                            Text("Tilt (H2): $h2Position°")
                         } else {
-                            Text("H1 Saved: Unknown")
-                            Text("H2 Saved: Unknown")
+                            Text("Pan (H1): Unknown")
+                            Text("Tilt (H2): Unknown")
                         }
-                        when {
-                            activeJog != null -> Text("Movement requested...")
-                            stopPending -> Text("Sending stop...")
-                            else -> Text("Hold an arrow to move")
-                        }
+                        if (activeJog != null) Text("Moving...")
 
                         Spacer(Modifier.height(20.dp))
                         HorizontalDivider()
                         Spacer(Modifier.height(16.dp))
 
                         Text("Battery", style = MaterialTheme.typography.titleLarge)
-                        MeasurementRow("Battery voltage", formatValue(batteryVoltage, "V"))
+                        MeasurementRow("Battery voltage", formatValue(batteryVoltage, "mV"))
                         Spacer(Modifier.height(16.dp))
                         HorizontalDivider()
                         Spacer(Modifier.height(16.dp))
 
                         Text("Solar Measurements", style = MaterialTheme.typography.titleLarge)
                         Spacer(Modifier.height(8.dp))
-                        MeasurementRow("Voltage", formatValue(solarMeasurements?.getOrNull(0), "V"))
-                        MeasurementRow("Current", formatValue(solarMeasurements?.getOrNull(1)?.times(1000f), "mA"))
-                        MeasurementRow("Power", formatValue(solarMeasurements?.getOrNull(2)?.times(1000f), "mW"))
+                        MeasurementRow("Voltage", formatValue(solarMeasurements?.getOrNull(0), "mV"))
+                        MeasurementRow("Current", formatValue(solarMeasurements?.getOrNull(1), "mA"))
+                        MeasurementRow("Power", formatValue(solarMeasurements?.getOrNull(2), "mW"))
                         // One-hour projection at the latest measured power, not integrated energy.
                         MeasurementRow("Estimated energy in 1 hour",
-                            formatValue(solarMeasurements?.getOrNull(2)?.times(1000f), "mWh"))
+                            formatValue(solarMeasurements?.getOrNull(2), "mWh"))
 
                         Spacer(Modifier.height(16.dp))
                         HorizontalDivider()
@@ -182,7 +203,7 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(8.dp))
                         for (i in 0 until 4) {
                             MeasurementRow("Photodiode ${i + 1}",
-                                formatValue(photodiodeMeasurements?.getOrNull(i), "V"))
+                                formatValue(photodiodeMeasurements?.getOrNull(i), "mV"))
                         }
                         Spacer(Modifier.height(16.dp))
                     }
@@ -236,7 +257,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun beginJog(jog: Jog): Boolean {
-        if (activeJog != null || stopPending || !positionsSynced ||
+        if (activeJog != null || !positionsSynced || !manualMode ||
             status != "Connected - Services discovered") return false
         if (!bleManager.startJog(jog.servoId, jog.positive)) return false
         activeJog = jog
@@ -247,7 +268,7 @@ class MainActivity : ComponentActivity() {
         val jog = activeJog ?: return
         if (expected != null && expected != jog) return
         activeJog = null
-        stopPending = bleManager.stopJog(jog.servoId)
+        bleManager.stopJog(jog.servoId)
     }
 
     @Composable
@@ -264,7 +285,7 @@ class MainActivity : ComponentActivity() {
 
     private fun formatValue(value: Float?, unit: String): String {
         if (value == null || !value.isFinite()) return "-- $unit"
-        return String.format(Locale.US, "%.3f %s", value, unit)
+        return String.format(Locale.US, "%.2f %s", value, unit)
     }
 
     private fun findSunflower() {
